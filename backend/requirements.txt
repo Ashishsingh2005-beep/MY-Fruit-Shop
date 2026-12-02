@@ -5,3 +5,5 @@ twilio
 google-generativeai
 flask-cors
 gunicorn
+pymongo
+dnspython

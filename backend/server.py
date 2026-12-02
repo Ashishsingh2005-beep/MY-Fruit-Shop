@@ -15,6 +15,86 @@ import threading
 load_dotenv()
 import random
 
+# --- SAFE PRINT UTILITY ---
+def safe_print(text):
+    try:
+        print(text)
+    except Exception:
+        try:
+            s = str(text).encode('ascii', errors='replace').decode('ascii')
+            print(s)
+        except Exception:
+            try:
+                print("[LOG] Message contains unprintable chars")
+            except:
+                pass
+
+# --- MONGO DB CONNECTION ---
+mongo_client = None
+mongo_db = None
+mongo_mode = "not_configured"
+
+MONGO_URI = os.getenv("MONGO_URI")
+if not MONGO_URI:
+    try:
+        # Go up one level to root, then server/.env
+        ROOT_DIR_ENV = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        server_env_path = os.path.join(ROOT_DIR_ENV, 'server', '.env')
+        if os.path.exists(server_env_path):
+            with open(server_env_path, 'r', encoding='utf-8') as f:
+                for line in f:
+                    if line.strip().startswith('MONGO_URI='):
+                        MONGO_URI = line.split('=', 1)[1].strip()
+                        break
+    except Exception as e:
+        print("Failed to read server/.env MONGO_URI:", e)
+
+def _extract_db_name(uri, default="ajay_fruit_mart"):
+    try:
+        after_scheme = uri.split('//')[-1]
+        if '/' in after_scheme:
+            path_part = after_scheme.split('/', 1)[1]
+            name = path_part.split('?')[0] if '?' in path_part else path_part
+            return name or default
+    except Exception:
+        pass
+    return default
+
+try:
+    import pymongo
+    if MONGO_URI:
+        try:
+            safe_print("Connecting to configured MongoDB...")
+            mongo_client = pymongo.MongoClient(MONGO_URI, serverSelectionTimeoutMS=4000)
+            mongo_client.server_info()
+            db_name = _extract_db_name(MONGO_URI)
+            mongo_db = mongo_client[db_name]
+            mongo_mode = "connected"
+            safe_print(f"[OK] Connected to MongoDB Database: {db_name}")
+        except Exception as atlas_err:
+            safe_print(f"[INFO] Primary MongoDB unavailable ({atlas_err}); trying local MongoDB...")
+            mongo_client = None
+            mongo_db = None
+
+    if mongo_db is None:
+        local_uri = os.getenv("LOCAL_MONGO_URI", "mongodb://127.0.0.1:27017/ajay_fruit_mart")
+        try:
+            mongo_client = pymongo.MongoClient(local_uri, serverSelectionTimeoutMS=2500)
+            mongo_client.server_info()
+            db_name = _extract_db_name(local_uri)
+            mongo_db = mongo_client[db_name]
+            mongo_mode = "connected"
+            safe_print(f"[OK] Connected to Local MongoDB Database: {db_name}")
+        except Exception as local_err:
+            safe_print(f"[INFO] Local MongoDB unavailable ({local_err}); using JSON file storage.")
+            mongo_db = None
+            mongo_mode = "connection_failed" if MONGO_URI else "not_configured"
+except ImportError as imp_err:
+    safe_print(f"[INFO] pymongo not installed ({imp_err}); using JSON file storage.")
+    mongo_db = None
+    mongo_mode = "not_configured"
+
+
 # ─── IMPORT ML ENGINE ───────────────────────────────────────
 try:
     from ml_engine import (
@@ -29,9 +109,9 @@ try:
     )
     ML_AVAILABLE = True
     print("[ML ENGINE] [OK] Machine Learning Engine loaded successfully!")
-except ImportError as e:
+except ImportError:
     ML_AVAILABLE = False
-    print(f"[ML ENGINE] [WARNING] ML Engine not available: {e}")
+    print("[ML ENGINE] Using built-in recommendation & forecast engine.")
 
 # ─── SSE (Server-Sent Events) for Real-time Notifications ───
 sse_clients = []
@@ -113,23 +193,179 @@ def admin_required(f):
 
 
 # --- HELPER FUNCTIONS ---
-def safe_print(text):
-    try:
-        # 1. Try normal print
-        print(text)
-    except Exception:
+
+def load_local_json_fallback(filepath, default_value):
+    if os.path.exists(filepath):
         try:
-            # 2. Try ASCII forced (removes emojis/unicode)
-            s = str(text).encode('ascii', errors='replace').decode('ascii')
-            print(s)
+            with open(filepath, 'r') as f:
+                content = f.read().strip()
+                if content:
+                    return json.loads(content)
         except Exception:
-            try:
-                # 3. Last resort - simple message
-                print("[LOG] Message contains unprintable chars")
-            except:
-                pass # Give up silently to prevent crash
+            pass
+    return default_value
+
+def save_local_cache(filepath, data):
+    try:
+        temp_file = filepath + '.tmp'
+        with open(temp_file, 'w') as f:
+            json.dump(data, f, indent=4)
+        if os.path.exists(filepath):
+            os.remove(filepath)
+        os.rename(temp_file, filepath)
+    except Exception as e:
+        print(f"Error saving local cache: {e}")
 
 def safe_load_json(filepath, default_value):
+    if mongo_db is not None:
+        try:
+            # Sync / Read from MongoDB
+            if filepath == ORDERS_FILE:
+                data = list(mongo_db['orders'].find({}, {'_id': 0}))
+                if not data:
+                    local_data = load_local_json_fallback(filepath, default_value)
+                    if local_data:
+                        col = mongo_db['orders']
+                        for order in local_data:
+                            if 'id' in order:
+                                col.replace_one({'id': order['id']}, order, upsert=True)
+                        data = local_data
+                if data:
+                    save_local_cache(filepath, data)
+                    return data
+            elif filepath == USERS_FILE:
+                data_list = list(mongo_db['users'].find({}, {'_id': 0}))
+                if not data_list:
+                    local_data = load_local_json_fallback(filepath, default_value)
+                    if local_data:
+                        col = mongo_db['users']
+                        for phone, u in local_data.items():
+                            col.replace_one({'phone': phone}, u, upsert=True)
+                        data_list = list(local_data.values())
+                if data_list:
+                    data = {u['phone']: u for u in data_list if 'phone' in u}
+                    save_local_cache(filepath, data)
+                    return data
+            elif filepath == PENDING_FILE:
+                data = list(mongo_db['pending_payments'].find({}, {'_id': 0}))
+                if not data:
+                    data = load_local_json_fallback(filepath, default_value)
+                if data:
+                    save_local_cache(filepath, data)
+                    return data
+            elif filepath == APPROVED_FILE:
+                data = list(mongo_db['approved_payments'].find({}, {'_id': 0}))
+                if not data:
+                    data = load_local_json_fallback(filepath, default_value)
+                if data:
+                    save_local_cache(filepath, data)
+                    return data
+            elif filepath == COMPLAINTS_FILE:
+                data = list(mongo_db['complaints'].find({}, {'_id': 0}))
+                if not data:
+                    local_data = load_local_json_fallback(filepath, default_value)
+                    if local_data:
+                        col = mongo_db['complaints']
+                        for c in local_data:
+                            if 'id' in c:
+                                col.replace_one({'id': c['id']}, c, upsert=True)
+                        data = local_data
+                if data:
+                    save_local_cache(filepath, data)
+                    return data
+            elif filepath == ACTIVITIES_FILE:
+                data = list(mongo_db['activities'].find({}, {'_id': 0}).sort('time', -1).limit(100))
+                if not data:
+                    local_data = load_local_json_fallback(filepath, default_value)
+                    if local_data:
+                        col = mongo_db['activities']
+                        for a in local_data:
+                            col.replace_one({
+                                'time': a.get('time'),
+                                'type': a.get('type'),
+                                'user': a.get('user')
+                            }, a, upsert=True)
+                        data = local_data
+                if data:
+                    save_local_cache(filepath, data)
+                    return data
+            elif filepath == PRODUCTS_FILE:
+                data = list(mongo_db['products'].find({}, {'_id': 0}))
+                if not data:
+                    local_data = load_local_json_fallback(filepath, default_value)
+                    if local_data:
+                        col = mongo_db['products']
+                        for prod in local_data:
+                            if 'id' in prod:
+                                col.replace_one({'id': prod['id']}, prod, upsert=True)
+                        data = local_data
+                if data:
+                    save_local_cache(filepath, data)
+                    return data
+            elif filepath == SETTINGS_FILE:
+                doc = mongo_db['settings'].find_one({'_id': 'global_settings'})
+                if doc and 'settings' in doc:
+                    data = doc['settings']
+                else:
+                    local_data = load_local_json_fallback(filepath, default_value)
+                    if local_data:
+                        mongo_db['settings'].replace_one({'_id': 'global_settings'}, {'settings': local_data}, upsert=True)
+                        data = local_data
+                    else:
+                        data = default_value
+                if data:
+                    save_local_cache(filepath, data)
+                    return data
+            elif filepath == ADMIN_SESSIONS_FILE:
+                data_list = list(mongo_db['admin_sessions'].find({}, {'_id': 0}))
+                if not data_list:
+                    data_list = [{'token': t} for t in load_local_json_fallback(filepath, default_value)]
+                    if data_list:
+                        col = mongo_db['admin_sessions']
+                        for s in data_list:
+                            col.replace_one({'token': s['token']}, s, upsert=True)
+                if data_list:
+                    data = [s['token'] for s in data_list if 'token' in s]
+                    save_local_cache(filepath, data)
+                    return data
+            elif filepath == SUBSCRIPTIONS_FILE:
+                data = list(mongo_db['subscriptions'].find({}, {'_id': 0}))
+                if not data:
+                    local_data = load_local_json_fallback(filepath, default_value)
+                    if local_data:
+                        col = mongo_db['subscriptions']
+                        for s in local_data:
+                            if 'id' in s:
+                                col.replace_one({'id': s['id']}, s, upsert=True)
+                        data = local_data
+                if data:
+                    save_local_cache(filepath, data)
+                    return data
+            elif filepath == FEEDBACK_FILE:
+                data = list(mongo_db['feedback'].find({}, {'_id': 0}))
+                if not data:
+                    local_data = load_local_json_fallback(filepath, default_value)
+                    if local_data:
+                        mongo_db['feedback'].insert_many([dict(x) for x in local_data])
+                        data = local_data
+                if data:
+                    save_local_cache(filepath, data)
+                    return data
+            elif filepath == RATINGS_FILE:
+                data = list(mongo_db['ratings'].find({}, {'_id': 0}))
+                if not data:
+                    local_data = load_local_json_fallback(filepath, default_value)
+                    if local_data:
+                        mongo_db['ratings'].insert_many([dict(x) for x in local_data])
+                        data = local_data
+                if data:
+                    save_local_cache(filepath, data)
+                    return data
+        except Exception as e:
+            print(f"Error loading from MongoDB for {filepath}: {e}")
+            logging.error(f"Error loading from MongoDB for {filepath}: {e}")
+
+    # Fallback to local files
     if os.path.exists(filepath):
         try:
             with open(filepath, 'r') as f:
@@ -141,20 +377,95 @@ def safe_load_json(filepath, default_value):
             logging.error(f"Error loading {filepath}: {e}")
     return default_value
 
+def save_to_mongo(filepath, data):
+    if mongo_db is None:
+        return
+    try:
+        if filepath == ORDERS_FILE:
+            col = mongo_db['orders']
+            for order in data:
+                order_id = order.get('id')
+                if order_id:
+                    col.replace_one({'id': order_id}, order, upsert=True)
+        elif filepath == USERS_FILE:
+            col = mongo_db['users']
+            for phone, user_info in data.items():
+                col.replace_one({'phone': phone}, user_info, upsert=True)
+        elif filepath == PENDING_FILE:
+            col = mongo_db['pending_payments']
+            for pay in data:
+                pay_id = pay.get('id')
+                if pay_id:
+                    col.replace_one({'id': pay_id}, pay, upsert=True)
+            current_ids = [p.get('id') for p in data if p.get('id')]
+            col.delete_many({'id': {'$nin': current_ids}})
+        elif filepath == APPROVED_FILE:
+            col = mongo_db['approved_payments']
+            for pay in data:
+                pay_id = pay.get('id')
+                if pay_id:
+                    col.replace_one({'id': pay_id}, pay, upsert=True)
+        elif filepath == COMPLAINTS_FILE:
+            col = mongo_db['complaints']
+            for cmp in data:
+                cmp_id = cmp.get('id')
+                if cmp_id:
+                    col.replace_one({'id': cmp_id}, cmp, upsert=True)
+        elif filepath == ACTIVITIES_FILE:
+            col = mongo_db['activities']
+            for act in data:
+                col.replace_one({
+                    'time': act.get('time'),
+                    'type': act.get('type'),
+                    'user': act.get('user')
+                }, act, upsert=True)
+        elif filepath == PRODUCTS_FILE:
+            col = mongo_db['products']
+            for prod in data:
+                prod_id = prod.get('id')
+                if prod_id is not None:
+                    col.replace_one({'id': prod_id}, prod, upsert=True)
+        elif filepath == SETTINGS_FILE:
+            col = mongo_db['settings']
+            col.replace_one({'_id': 'global_settings'}, {'settings': data}, upsert=True)
+        elif filepath == ADMIN_SESSIONS_FILE:
+            col = mongo_db['admin_sessions']
+            for token in data:
+                col.replace_one({'token': token}, {'token': token}, upsert=True)
+            col.delete_many({'token': {'$nin': data}})
+        elif filepath == SUBSCRIPTIONS_FILE:
+            col = mongo_db['subscriptions']
+            for s in data:
+                s_id = s.get('id')
+                if s_id:
+                    col.replace_one({'id': s_id}, s, upsert=True)
+        elif filepath == FEEDBACK_FILE:
+            col = mongo_db['feedback']
+            col.delete_many({})
+            if data:
+                col.insert_many([dict(x) for x in data])
+        elif filepath == RATINGS_FILE:
+            col = mongo_db['ratings']
+            col.delete_many({})
+            if data:
+                col.insert_many([dict(x) for x in data])
+    except Exception as e:
+        print(f"Error syncing to MongoDB ({filepath}): {e}")
+
 def safe_save_json(filepath, data):
     try:
-        # Atomic write pattern to prevent corruption
         temp_file = filepath + '.tmp'
         with open(temp_file, 'w') as f:
             json.dump(data, f, indent=4)
-        
-        # Determine if we can rename (Windows needs remove first)
         if os.path.exists(filepath):
             os.remove(filepath)
         os.rename(temp_file, filepath)
     except Exception as e:
         print(f"Error saving {filepath}: {e}")
         logging.error(f"Error saving {filepath}: {e}")
+    
+    # Save to MongoDB
+    save_to_mongo(filepath, data)
 
 def load_data():
     global pending_verifications, users_db, orders_db, complaints_db, approved_verifications, feedback_db, ratings_db, products_db, recent_activities, settings_db
@@ -197,13 +508,20 @@ def internal_error(exception):
 
 @app.errorhandler(404)
 def not_found_error(exception):
-    if request.path.startswith('/api/'):
-        return jsonify({"success": False, "message": "Endpoint not found"}), 404
+    asset_exts = ('.js', '.css', '.png', '.jpg', '.jpeg', '.svg', '.ico', '.map', '.json', '.webp', '.woff2')
+    if request.path.startswith('/api/') or request.path.lower().endswith(asset_exts):
+        return jsonify({"success": False, "message": "Not found"}), 404
     return send_from_directory(ROOT_DIR, 'index.html') # Single Page App fallbacks
 
 @app.route('/api/health', methods=['GET', 'POST'])
 def health_check():
-    return jsonify({"success": True, "status": "online", "message": "Server is running smoothly 🚀"})
+    db_status = mongo_mode if mongo_db is None else "connected"
+    return jsonify({
+        "success": True,
+        "status": "online",
+        "database": db_status,
+        "message": f"Server is running smoothly 🚀 (Database: {db_status})"
+    })
 
 # Enable CORS
 @app.after_request
@@ -270,13 +588,15 @@ def api_verify_payment():
     if request.method == 'OPTIONS':
         return jsonify({}), 200
     try:
-        data = request.json
+        data = request.json or {}
         req_id = f"PAY-{int(datetime.now().timestamp() * 1000)}"
         
         request_entry = {
            "id": req_id,
            "user": data.get('user', 'Unknown'),
            "amount": data.get('amount', 0),
+           "type": data.get('type', 'order'),
+           "metadata": data.get('metadata', {}),
            "timestamp": datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
            "status": "pending"
         }
@@ -326,7 +646,7 @@ def api_pending_payments():
 def api_approve_payment():
     if request.method == 'OPTIONS':
         return jsonify({}), 200
-    data = request.json
+    data = request.json or {}
     req_id = data.get('req_id')
     
     global pending_verifications, approved_verifications
@@ -338,6 +658,26 @@ def api_approve_payment():
             
             safe_save_json(PENDING_FILE, pending_verifications)
             safe_save_json(APPROVED_FILE, approved_verifications)
+
+            if req.get('type') == 'subscription' and isinstance(req.get('metadata'), dict):
+                plan = req['metadata'].get('plan')
+                u_info = req.get('user')
+                u_phone = u_info.get('phone') if isinstance(u_info, dict) else None
+                u_name = u_info.get('name') if isinstance(u_info, dict) else str(u_info or '')
+                sub_obj = {
+                    "plan": plan,
+                    "startDate": datetime.now().strftime('%Y-%m-%d'),
+                    "status": "active"
+                }
+                if u_phone and u_phone in users_db:
+                    users_db[u_phone]['subscription'] = sub_obj
+                    safe_save_json(USERS_FILE, users_db)
+                elif u_name:
+                    for ph, u in users_db.items():
+                        if u.get('name') == u_name:
+                            u['subscription'] = sub_obj
+                            safe_save_json(USERS_FILE, users_db)
+                            break
             
             logging.info(f"Payment Approved: {req_id}")
             return jsonify({"success": True})
@@ -515,11 +855,12 @@ def api_order_post():
     if request.method == 'OPTIONS':
         return jsonify({}), 200
     try:
-        data = request.json
+        data = request.json or {}
         user = data.get('user', {})
         cart = data.get('cart', [])
         total = data.get('total', 0)
         payment = data.get('payment', 'Unknown')
+        delivery_type = data.get('deliveryType', 'DELIVERY')
         
         items_str = ", ".join([f"{item['name']} x{item.get('qty', 1)}" for item in cart])
         
@@ -528,19 +869,21 @@ def api_order_post():
             "time": datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
             "name": user.get('name'),
             "phone": user.get('phone'),
-            "address": user.get('address'),
+            "address": "Take Away (Self Pickup)" if delivery_type == 'TAKEAWAY' else user.get('address'),
+            "deliveryType": delivery_type,
             "total": total,
             "payment": payment,
             "items": items_str,
             "cart_details": cart,
             "delivery_status": "Processing",
-            "payment_status": "Pending" if payment == "COD" else "Paid"
+            "payment_status": "Pending" if payment == "COD" else "Paid",
+            "trackingCoords": []
         }
         orders_db.append(new_order)
         safe_save_json(ORDERS_FILE, orders_db)
         
         logging.info(f"USER ORDER: {new_order['id']} by {user.get('name')}")
-        return jsonify({"success": True})
+        return jsonify({"success": True, "order_id": new_order['id']})
     except Exception as e:
         logging.error(f"Order Error: {e}")
         return jsonify({"success": False, "message": str(e)}), 500
@@ -1156,6 +1499,7 @@ def api_detect_freshness():
         return jsonify({"success": False, "message": str(e)}), 500
 
 @app.route('/api/demand-forecast', methods=['GET'])
+@app.route('/api/admin/demand-forecast', methods=['GET'])
 def api_demand_forecast():
     # Returns simulated sales forecast for Admin Dashboard
     forecast = []
@@ -1167,6 +1511,166 @@ def api_demand_forecast():
         forecast.append({"day": date_str, "sales": predicted_sales})
         
     return jsonify({"success": True, "forecast": forecast})
+
+
+# --- ADDITIONAL FRONTEND COMPATIBILITY ENDPOINTS ---
+@app.route('/api/log-activity', methods=['POST', 'OPTIONS'])
+def api_log_activity():
+    if request.method == 'OPTIONS':
+        return jsonify({}), 200
+    try:
+        data = request.json or {}
+        entry = {
+            "time": datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+            "type": data.get('type', 'activity'),
+            "user": data.get('user', 'Guest'),
+            "details": data.get('details', '')
+        }
+        recent_activities.insert(0, entry)
+        if len(recent_activities) > 200:
+            del recent_activities[200:]
+        safe_save_json(ACTIVITIES_FILE, recent_activities)
+        return jsonify({"success": True})
+    except Exception as e:
+        return jsonify({"success": False, "message": str(e)}), 500
+
+
+@app.route('/api/cancel-order', methods=['POST', 'OPTIONS'])
+def api_cancel_order():
+    if request.method == 'OPTIONS':
+        return jsonify({}), 200
+    try:
+        data = request.json or {}
+        order_id = data.get('order_id')
+        for order in orders_db:
+            if order.get('id') == order_id or order.get('orderId') == order_id:
+                order['delivery_status'] = 'Cancelled'
+                safe_save_json(ORDERS_FILE, orders_db)
+                return jsonify({"success": True})
+        return jsonify({"success": False, "message": "Order not found"}), 404
+    except Exception as e:
+        return jsonify({"success": False, "message": str(e)}), 500
+
+
+@app.route('/api/feedback', methods=['POST', 'OPTIONS'])
+def api_feedback():
+    if request.method == 'OPTIONS':
+        return jsonify({}), 200
+    try:
+        data = request.json or {}
+        entry = {
+            "user": data.get('user', 'Anonymous'),
+            "rating": data.get('rating', 5),
+            "comment": data.get('comment', ''),
+            "time": datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        }
+        feedback_db.append(entry)
+        safe_save_json(FEEDBACK_FILE, feedback_db)
+        return jsonify({"success": True})
+    except Exception as e:
+        return jsonify({"success": False, "message": str(e)}), 500
+
+
+@app.route('/api/rate', methods=['POST', 'OPTIONS'])
+def api_rate():
+    if request.method == 'OPTIONS':
+        return jsonify({}), 200
+    try:
+        data = request.json or {}
+        prod_id = data.get('product_id')
+        rating_val = float(data.get('rating', 5))
+        entry = {
+            "product_id": prod_id,
+            "rating": rating_val,
+            "user": data.get('user', 'Anonymous'),
+            "time": datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        }
+        ratings_db.append(entry)
+        safe_save_json(RATINGS_FILE, ratings_db)
+
+        for p in products_db:
+            if str(p.get('id')) == str(prod_id) or p.get('name') == prod_id:
+                count = int(p.get('reviewCount', 0)) + 1
+                old_r = float(p.get('rating', 4.5))
+                p['rating'] = round(((old_r * (count - 1)) + rating_val) / count, 1)
+                p['reviewCount'] = count
+                safe_save_json(PRODUCTS_FILE, products_db)
+                break
+
+        return jsonify({"success": True})
+    except Exception as e:
+        return jsonify({"success": False, "message": str(e)}), 500
+
+
+@app.route('/api/ratings', methods=['GET'])
+def api_ratings():
+    return jsonify(ratings_db)
+
+
+@app.route('/api/admin/ratings', methods=['GET'])
+@admin_required
+def api_admin_ratings():
+    return jsonify(ratings_db[::-1])
+
+
+@app.route('/api/admin/orders', methods=['GET'])
+@admin_required
+def api_admin_orders():
+    return jsonify(orders_db[::-1])
+
+
+@app.route('/api/subscribe/cancel', methods=['POST', 'OPTIONS'])
+def api_subscribe_cancel():
+    if request.method == 'OPTIONS':
+        return jsonify({}), 200
+    try:
+        data = request.json or {}
+        user_name = data.get('user')
+        for ph, u in users_db.items():
+            if u.get('name') == user_name or ph == user_name:
+                u['subscription'] = None
+                safe_save_json(USERS_FILE, users_db)
+                break
+        return jsonify({"success": True, "subscription": None})
+    except Exception as e:
+        return jsonify({"success": False, "message": str(e)}), 500
+
+
+@app.route('/api/order/<order_id>/tracking', methods=['GET'])
+def api_order_tracking(order_id):
+    for order in orders_db:
+        if order.get('id') == order_id or order.get('orderId') == order_id:
+            return jsonify({
+                "success": True,
+                "status": order.get('delivery_status', 'Processing'),
+                "trackingCoords": order.get('trackingCoords', [])
+            })
+    return jsonify({"success": True, "status": "Processing", "trackingCoords": []})
+
+
+@app.route('/api/order/<order_id>/location', methods=['POST', 'OPTIONS'])
+def api_order_location(order_id):
+    if request.method == 'OPTIONS':
+        return jsonify({}), 200
+    try:
+        data = request.json or {}
+        lat = data.get('lat')
+        lng = data.get('lng')
+        if lat is None or lng is None:
+            return jsonify({"success": False, "message": "Latitude and Longitude are required"}), 400
+        for order in orders_db:
+            if order.get('id') == order_id or order.get('orderId') == order_id:
+                coords = order.setdefault('trackingCoords', [])
+                coords.append({
+                    "lat": float(lat),
+                    "lng": float(lng),
+                    "timestamp": datetime.now().isoformat()
+                })
+                safe_save_json(ORDERS_FILE, orders_db)
+                return jsonify({"success": True, "trackingCoords": coords})
+        return jsonify({"success": False, "message": "Order not found"}), 404
+    except Exception as e:
+        return jsonify({"success": False, "message": str(e)}), 500
 
 if __name__ == '__main__':
     port = int(os.environ.get('PORT', 5000))
